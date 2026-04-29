@@ -1,0 +1,9 @@
+node_modules
+client/node_modules
+client/build
+server/node_modules
+server/uploads
+.git
+.gitignore
+README.MD
+test.html

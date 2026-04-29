@@ -1,0 +1,197 @@
+import React, { useState } from "react";
+import "./App.css";
+import "@fortawesome/fontawesome-free/css/all.min.css";
+
+const initialApprovalRequests = [
+  {
+    id: 'REQ-2023-001',
+    requester: 'John Smith',
+    amount: 12500,
+    description: 'Marketing campaign budget',
+    approvalLevel: 'Director → Manager',
+    status: 'pending',
+    date: '2023-10-15T10:30:00',
+    department: 'Marketing',
+    approvalsNeeded: 4,
+    approvalsReceived: 2,
+    history: [
+      { position: 'Director', action: 'approved', date: '2023-10-15T11:15:00', comment: 'Budget looks reasonable' },
+      { position: 'Manager', action: 'approved', date: '2023-10-16T09:45:00', comment: 'Campaign strategy is solid' }
+    ]
+  },
+  // ... (add other requests as needed)
+];
+
+function App() {
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [modalOpen, setModalOpen] = useState(false);
+  const [selectedRequest, setSelectedRequest] = useState(null);
+  const [approvalRequests] = useState(initialApprovalRequests);
+
+  const userName = "Admin User";
+  const userInitials = userName.split(" ").map(n => n[0]).join("");
+  const userRoles = ['Director', 'Manager', 'Supervisor', 'Officer', 'Clerk'];
+  const userRole = userRoles[Math.floor(Math.random() * userRoles.length)];
+  const pendingCount = approvalRequests.filter(req => req.status === 'pending').length;
+
+  const openRequestModal = (request) => {
+    setSelectedRequest(request);
+    setModalOpen(true);
+  };
+
+  const closeRequestModal = () => {
+    setModalOpen(false);
+    setSelectedRequest(null);
+  };
+
+  return (
+    <div className="flex h-screen overflow-hidden">
+      {/* Sidebar */}
+      <div className={`sidebar bg-white w-64 border-r border-gray-200 flex flex-col${sidebarOpen ? " open" : ""}`} id="sidebar">
+        <div className="p-4 border-b border-gray-200">
+          <h1 className="text-xl font-bold text-gray-800">ApprovalFlow</h1>
+          <p className="text-sm text-gray-500">Hierarchical Approval System</p>
+        </div>
+        <div className="p-4 border-b border-gray-200">
+          <div className="flex items-center space-x-3">
+            <div className="w-10 h-10 rounded-full bg-purple-500 flex items-center justify-center text-white font-bold">
+              <span>{userInitials}</span>
+            </div>
+            <div>
+              <p className="font-medium">{userName}</p>
+              <p className="text-xs text-gray-500">{userRole}</p>
+            </div>
+          </div>
+        </div>
+        <nav className="flex-1 overflow-y-auto">
+          <div className="p-2">
+            <a href="#" className="flex items-center space-x-2 p-2 rounded-lg bg-purple-50 text-purple-700">
+              <i className="fas fa-tachometer-alt w-5 text-center"></i>
+              <span>Dashboard</span>
+            </a>
+            <a href="#" className="flex items-center space-x-2 p-2 rounded-lg hover:bg-gray-100 text-gray-700 mt-1">
+              <i className="fas fa-inbox w-5 text-center"></i>
+              <span>My Approvals</span>
+              <span className="ml-auto bg-purple-500 text-white text-xs px-2 py-1 rounded-full">{pendingCount}</span>
+            </a>
+            <a href="#" className="flex items-center space-x-2 p-2 rounded-lg hover:bg-gray-100 text-gray-700 mt-1">
+              <i className="fas fa-paper-plane w-5 text-center"></i>
+              <span>Submitted Requests</span>
+            </a>
+            <a href="#" className="flex items-center space-x-2 p-2 rounded-lg hover:bg-gray-100 text-gray-700 mt-1">
+              <i className="fas fa-history w-5 text-center"></i>
+              <span>History</span>
+            </a>
+            <div className="mt-4 pt-2 border-t border-gray-200">
+              <p className="px-2 text-xs font-semibold text-gray-500 uppercase tracking-wider">Settings</p>
+              <a href="#" className="flex items-center space-x-2 p-2 rounded-lg hover:bg-gray-100 text-gray-700 mt-1">
+                <i className="fas fa-cog w-5 text-center"></i>
+                <span>Preferences</span>
+              </a>
+              <a href="#" className="flex items-center space-x-2 p-2 rounded-lg hover:bg-gray-100 text-gray-700 mt-1">
+                <i className="fas fa-users w-5 text-center"></i>
+                <span>Team</span>
+              </a>
+            </div>
+          </div>
+        </nav>
+        <div className="p-4 border-t border-gray-200">
+          <button className="flex items-center space-x-2 text-gray-700 hover:text-purple-700">
+            <i className="fas fa-sign-out-alt"></i>
+            <span>Logout</span>
+          </button>
+        </div>
+      </div>
+
+      {/* Main Content */}
+      <div className="flex-1 flex flex-col overflow-hidden">
+        {/* Top Navigation */}
+        <header className="bg-white border-b border-gray-200 flex items-center justify-between p-4">
+          <div className="flex items-center space-x-4">
+            <button id="sidebarToggle" className="md:hidden text-gray-500 focus:outline-none" onClick={() => setSidebarOpen(!sidebarOpen)}>
+              <i className="fas fa-bars"></i>
+            </button>
+            <h2 className="text-lg font-semibold text-gray-800">Approval Dashboard</h2>
+          </div>
+          <div className="flex items-center space-x-4">
+            <button className="p-2 rounded-full hover:bg-gray-100 text-gray-500">
+              <i className="fas fa-bell"></i>
+              <span className="sr-only">Notifications</span>
+            </button>
+            <button className="p-2 rounded-full hover:bg-gray-100 text-gray-500">
+              <i className="fas fa-question-circle"></i>
+              <span className="sr-only">Help</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Main Content Area */}
+        <main className="flex-1 overflow-y-auto p-4 md:p-6">
+          {/* Stats Cards */}
+          {/* ... (copy the stats cards JSX from your HTML) ... */}
+
+          {/* Approval Requests Table */}
+          <div className="bg-white rounded-lg shadow overflow-hidden mb-6">
+            <div className="overflow-x-auto">
+              <table className="min-w-full divide-y divide-gray-200">
+                <thead className="bg-gray-50">
+                  <tr>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Request ID</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Requester</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Amount</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Description</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Approval Level</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Status</th>
+                    <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="bg-white divide-y divide-gray-200">
+                  {approvalRequests.map(request => (
+                    <tr key={request.id} className="hover:bg-gray-50 cursor-pointer" onClick={() => openRequestModal(request)}>
+                      <td className="px-6 py-4 text-sm font-medium text-gray-900">{request.id}</td>
+                      <td className="px-6 py-4 text-sm text-gray-500">{request.requester} ({request.department})</td>
+                      <td className="px-6 py-4 text-sm text-gray-900 font-medium">
+                        {new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(request.amount)}
+                      </td>
+                      <td className="px-6 py-4 text-sm text-gray-500 max-w-xs truncate">{request.description}</td>
+                      <td className="px-6 py-4 text-sm text-gray-500">{request.approvalLevel}</td>
+                      <td className="px-6 py-4 text-sm">
+                        <span className={`px-2 py-1 text-xs font-medium rounded-full text-white status-${request.status}`}>
+                          {request.status.charAt(0).toUpperCase() + request.status.slice(1)}
+                        </span>
+                      </td>
+                      <td className="px-6 py-4 text-right text-sm font-medium">
+                        <button className="text-purple-600 hover:text-purple-900" onClick={e => { e.stopPropagation(); openRequestModal(request); }}>View</button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* ... (other sections like Approval Process Flow, etc.) ... */}
+
+          {/* Request Details Modal */}
+          {modalOpen && selectedRequest && (
+            <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
+              <div className="bg-white rounded-lg shadow-xl max-w-2xl w-full max-h-screen overflow-y-auto">
+                <div className="p-6">
+                  <div className="flex justify-between items-start mb-4">
+                    <h3 className="text-xl font-bold text-gray-800">Request Details</h3>
+                    <button className="text-gray-500 hover:text-gray-700" onClick={closeRequestModal}>
+                      <i className="fas fa-times"></i>
+                    </button>
+                  </div>
+                  {/* ... (modal content, similar to HTML, using selectedRequest) ... */}
+                </div>
+              </div>
+            </div>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
+
+export default App;
