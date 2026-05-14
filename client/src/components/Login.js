@@ -1,13 +1,11 @@
 import React, { useState } from 'react';
 
 const DEMO_ACCOUNTS = [
-  { role: 'Employee',  email: 'employee@company.com' },
-  { role: 'Engineer',  email: 'engineer@company.com' },
-  { role: 'Manager',   email: 'manager@company.com'  },
-  { role: 'Director',  email: 'director@company.com' },
-  { role: 'VP',        email: 'vp@company.com'       },
-  { role: 'CFO',       email: 'cfo@company.com'      },
-  { role: 'Admin',     email: 'admin@company.com'    },
+  { role: 'Submitter', email: 'alice@company.com' },
+  { role: 'Submitter', email: 'bob@company.com'   },
+  { role: 'Approver',  email: 'carol@company.com' },
+  { role: 'Approver',  email: 'david@company.com' },
+  { role: 'Admin',     email: 'admin@company.com' },
 ];
 
 const Login = ({ onLogin }) => {
@@ -72,7 +70,7 @@ const Login = ({ onLogin }) => {
         <div className="login-accounts">
           <div className="login-accounts-title">Demo accounts</div>
           {DEMO_ACCOUNTS.map(({ role, email: demoEmail }) => (
-            <div className="login-account-row" key={role}>
+            <div className="login-account-row" key={demoEmail}>
               <span className="badge-role">{role}</span>
               <span className="login-account-email">{demoEmail}</span>
             </div>

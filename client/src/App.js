@@ -83,10 +83,10 @@ function App() {
               <Route path="/approvals" element={<MyApprovals user={user} />} />
               <Route path="/completed-approvals" element={<CompletedApprovals user={user} />} />
               <Route path="/requests" element={<SubmittedRequests user={user} />} />
-              {user.role === 'engineer' && (
+              {user.role === 'submitter' && (
                 <Route path="/create" element={<CreateRequest user={user} />} />
               )}
-              {(user.role === 'admin' || user.role === 'cfo') && (
+              {user.role === 'admin' && (
                 <Route path="/admin" element={<AdminPanel user={user} />} />
               )}
               <Route path="*" element={<Navigate to="/" replace />} />

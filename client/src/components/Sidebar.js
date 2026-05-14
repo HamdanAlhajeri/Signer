@@ -12,11 +12,11 @@ const Sidebar = ({ user, onLogout }) => {
     { path: '/requests',            label: 'Submitted Requests' },
   ];
 
-  if (user.role === 'engineer') {
-    navItems.push({ path: '/create', label: 'Create Request' });
+  if (user.role === 'submitter') {
+    navItems.push({ path: '/create', label: 'New Request' });
   }
 
-  if (user.role === 'admin' || user.role === 'cfo') {
+  if (user.role === 'admin') {
     navItems.push({ path: '/admin', label: 'Admin Panel' });
   }
 

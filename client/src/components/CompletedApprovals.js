@@ -1,7 +1,9 @@
 import React, { useState, useEffect, useRef } from 'react';
 import axios from 'axios';
-import { PDFDocument, rgb } from 'pdf-lib';
 import * as pdfjsLib from 'pdfjs-dist/webpack';
+import StatusBadge from './StatusBadge';
+
+// Fix D1: removed unused PDFDocument, rgb import from pdf-lib
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = `//cdnjs.cloudflare.com/ajax/libs/pdf.js/${pdfjsLib.version}/pdf.worker.min.js`;
 
@@ -39,7 +41,12 @@ function createPdfViewer(container, fileUrl) {
 
   async function loadPdf() {
     try {
-      const res = await fetch(fileUrl);
+      // Fix S1: include auth token so the authenticated file endpoint works
+      const token = localStorage.getItem('token');
+      const res = await fetch(fileUrl, {
+        headers: { 'Authorization': `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = await res.arrayBuffer();
       pdfDoc = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
       totalPages = pdfDoc.numPages;
@@ -64,12 +71,6 @@ function createPdfViewer(container, fileUrl) {
   nextBtn.onclick = () => { if (currentPage < totalPages) { currentPage++; renderPage(); } };
 
   loadPdf();
-}
-
-function statusBadge(status) {
-  if (status === 'approved') return <span className="badge badge-success">Approved</span>;
-  if (status === 'rejected') return <span className="badge badge-danger">Rejected</span>;
-  return <span className="badge badge-warning">Pending</span>;
 }
 
 const FILTERS = ['all', 'approved', 'rejected'];
@@ -145,8 +146,8 @@ const CompletedApprovals = () => {
                   <td className="td-primary">{a.title}</td>
                   <td className="td-muted">{a.requester_name}</td>
                   <td>${a.amount.toLocaleString()}</td>
-                  <td>{statusBadge(a.status)}</td>
-                  <td>{statusBadge(a.request_status)}</td>
+                  <td><StatusBadge status={a.status} /></td>
+                  <td><StatusBadge status={a.request_status} /></td>
                   <td className="td-muted">{new Date(a.approval_date).toLocaleDateString()}</td>
                   <td>
                     {a.attachment_path && (
@@ -191,7 +192,7 @@ const CompletedApprovals = () => {
                 </div>
                 <div className="detail-field">
                   <label>Overall Status</label>
-                  <p>{statusBadge(selected.request_status)}</p>
+                  <p><StatusBadge status={selected.request_status} /></p>
                 </div>
               </div>
 

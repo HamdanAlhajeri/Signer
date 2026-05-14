@@ -1,8 +1,8 @@
-// Role hierarchy definition - used throughout the application
-const ROLE_HIERARCHY = ['engineer', 'employee', 'manager', 'director', 'vp', 'cfo'];
-const ALL_ROLES = [...ROLE_HIERARCHY, 'admin'];
+const ROLES = ['submitter', 'approver', 'admin'];
 
-module.exports = {
-  ROLE_HIERARCHY,
-  ALL_ROLES
-};
+const CATEGORIES = [
+  'Agreement', 'Quotation', 'Invoice', 'Offer',
+  'Expense Report', 'Commercial Proposal', 'Maintenance Procedure', 'Payment',
+];
+
+module.exports = { ROLES, CATEGORIES };

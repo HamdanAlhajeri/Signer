@@ -5,72 +5,87 @@ const jwt = require('jsonwebtoken');
 const Database = require('better-sqlite3');
 const { body, validationResult } = require('express-validator');
 const multer = require('multer');
+const rateLimit = require('express-rate-limit');
 const path = require('path');
 const fs = require('fs');
-const { ROLE_HIERARCHY, ALL_ROLES } = require('./constants');
+const { ROLES, CATEGORIES } = require('./constants');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
 
-// Create uploads directory if it doesn't exist
-const uploadsDir = path.join(__dirname, 'uploads');
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir);
+if (!process.env.JWT_SECRET) {
+  console.warn('WARNING: JWT_SECRET env var is not set. Using insecure default. Set it before deploying.');
 }
 
-// Configure multer for file uploads
+const uploadsDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir);
+
 const storage = multer.diskStorage({
-  destination: function (req, file, cb) {
-    cb(null, uploadsDir);
-  },
-  filename: function (req, file, cb) {
-    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
-    cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+  destination: (req, file, cb) => cb(null, uploadsDir),
+  filename: (req, file, cb) => {
+    const unique = Date.now() + '-' + Math.round(Math.random() * 1e9);
+    cb(null, file.fieldname + '-' + unique + path.extname(file.originalname));
   }
 });
 
 const upload = multer({
-  storage: storage,
-  limits: {
-    fileSize: 10 * 1024 * 1024 // Increased to 10MB limit for edited PDFs
-  },
-  fileFilter: function (req, file, cb) {
-    console.log('Multer file filter - file:', file.fieldname, file.mimetype, file.originalname);
-    if (file.mimetype === 'application/pdf') {
-      cb(null, true);
-    } else {
-      console.log('Rejecting non-PDF file:', file.mimetype);
-      cb(new Error('Only PDF files are allowed'), false);
-    }
+  storage,
+  limits: { fileSize: 10 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (file.mimetype === 'application/pdf') cb(null, true);
+    else cb(new Error('Only PDF files are allowed'), false);
   }
 });
 
-// Middleware
-app.use(cors());
+// Fix S4: restrict CORS to the configured client origin only
+const allowedOrigin = process.env.CLIENT_ORIGIN || 'http://localhost:3000';
+app.use(cors({ origin: allowedOrigin, credentials: true }));
 app.use(express.json());
-app.use('/uploads', express.static(uploadsDir));
 
-// Serve files endpoint
-app.get('/api/files/:filename', (req, res) => {
-  const filename = req.params.filename;
-  const filePath = path.join(uploadsDir, filename);
-  
-  // Check if file exists
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: 'File not found' });
-  }
+// Fix S5: rate-limit the login endpoint (max 20 attempts per 15 min per IP)
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { error: 'Too many login attempts. Please try again later.' },
 });
 
-// Database setup
-const db = new Database('signer.db');
+// Fix S1 / S2: file download requires auth; Fix S3: validate filename stays inside uploads dir
+app.get('/api/files/:filename', authenticateToken, (req, res) => {
+  const filename = path.basename(req.params.filename); // strip any path components
+  const filePath = path.join(uploadsDir, filename);
+  // Ensure the resolved path is still inside uploadsDir
+  if (!filePath.startsWith(uploadsDir + path.sep) && filePath !== uploadsDir) {
+    return res.status(400).json({ error: 'Invalid filename' });
+  }
+  if (fs.existsSync(filePath)) res.sendFile(filePath);
+  else res.status(404).json({ error: 'File not found' });
+});
 
-// Initialize database tables
+// Fix B7: use an absolute path so the DB is found regardless of CWD
+const db = new Database(path.join(__dirname, 'signer.db'));
+
+// Fix S6: enable foreign key enforcement (SQLite default is OFF)
+db.pragma('foreign_keys = ON');
+
+// Role mapping for migrating old data
+const OLD_ROLE_MAP = {
+  engineer: 'submitter',
+  employee: 'submitter',
+  manager: 'approver',
+  director: 'approver',
+  vp: 'approver',
+  cfo: 'approver',
+  admin: 'admin',
+  submitter: 'submitter',
+  approver: 'approver',
+};
+
 function initializeDatabase() {
-  // Users table
-  const rolesConstraint = ALL_ROLES.map(r => `'${r}'`).join(', ');
+  const rolesConstraint = ROLES.map(r => `'${r}'`).join(', ');
+
   db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -82,7 +97,6 @@ function initializeDatabase() {
     )
   `);
 
-  // Requests table
   db.exec(`
     CREATE TABLE IF NOT EXISTS requests (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -98,7 +112,6 @@ function initializeDatabase() {
     )
   `);
 
-  // Approvals table
   db.exec(`
     CREATE TABLE IF NOT EXISTS approvals (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -113,7 +126,6 @@ function initializeDatabase() {
     )
   `);
 
-  // Notifications table
   db.exec(`
     CREATE TABLE IF NOT EXISTS notifications (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -129,787 +141,393 @@ function initializeDatabase() {
     )
   `);
 
-  // Migration: Add attachment_path column if it doesn't exist
+  // Clean up any stale probe user from earlier migration attempts
   try {
-    db.exec('ALTER TABLE requests ADD COLUMN attachment_path TEXT');
-    console.log('Added attachment_path column to requests table');
-  } catch (error) {
-    // Column already exists, ignore the error
-    console.log('attachment_path column already exists');
-  }
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.prepare("DELETE FROM users WHERE email = '__probe__@__probe__'").run();
+    db.exec('PRAGMA foreign_keys = ON');
+  } catch (_) {}
 
-  // Migration: Update users table to support admin role
-  try {
-    // First, try to create an admin user to test if the constraint allows it
-    const passwordHash = bcrypt.hashSync('test123', 10);
-    const testInsert = db.prepare('INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)');
-    testInsert.run('Test Admin', 'test@test.com', 'admin', passwordHash);
-    
-    // If we get here, admin role is supported, so delete the test user
-    db.prepare('DELETE FROM users WHERE email = ?').run('test@test.com');
-    console.log('Admin role is already supported');
-  } catch (error) {
-    if (error.message.includes('CHECK constraint failed')) {
-      console.log('Admin role not supported, recreating users table...');
-      
+  // Migrate users table if it still uses old roles
+  const userSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get();
+  const needsMigration = userSchema && !userSchema.sql.includes("'submitter'");
+  if (needsMigration) {
+    console.log('Migrating users table to new roles…');
+    const existing = db.prepare('SELECT * FROM users').all();
+    db.exec('PRAGMA foreign_keys = OFF');
+    db.exec('DROP TABLE IF EXISTS users');
+    db.exec(`
+      CREATE TABLE users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL,
+        role TEXT NOT NULL CHECK (role IN (${rolesConstraint})),
+        password_hash TEXT NOT NULL,
+        created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+    const ins = db.prepare('INSERT INTO users (name, email, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?)');
+    for (const u of existing) {
+      const newRole = OLD_ROLE_MAP[u.role] || 'submitter';
       try {
-        // Backup existing users
-        const existingUsers = db.prepare('SELECT * FROM users').all();
-        
-        // Drop and recreate users table
-        db.exec('DROP TABLE IF EXISTS users');
-        
-        db.exec(`
-          CREATE TABLE users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT NOT NULL,
-            email TEXT UNIQUE NOT NULL,
-            role TEXT NOT NULL CHECK (role IN (${rolesConstraint})),
-            password_hash TEXT NOT NULL,
-            created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-          )
-        `);
-        
-        // Restore existing users
-        const insertUser = db.prepare('INSERT INTO users (name, email, role, password_hash, created_at) VALUES (?, ?, ?, ?, ?)');
-        for (const user of existingUsers) {
-          insertUser.run(user.name, user.email, user.role, user.password_hash, user.created_at);
-        }
-        
-        console.log('Users table recreated successfully with admin role support');
-      } catch (recreateError) {
-        console.error('Failed to recreate users table:', recreateError.message);
+        ins.run(u.name, u.email, newRole, u.password_hash, u.created_at);
+      } catch (err) {
+        // Fix Q6: log migration failures instead of silently swallowing them
+        console.warn(`Skipped user ${u.email} during migration: ${err.message}`);
       }
-    } else {
-      console.log('Other error during admin test:', error.message);
     }
+    db.exec('PRAGMA foreign_keys = ON');
+    console.log('Users table migrated.');
   }
 
-  // Insert default users if they don't exist
-  const userCount = db.prepare('SELECT COUNT(*) as count FROM users').get();
-  if (userCount.count === 0) {
-    console.log('Creating default users...');
+  // Seed default users if table is empty
+  const count = db.prepare('SELECT COUNT(*) as c FROM users').get().c;
+  if (count === 0) {
     const defaultUsers = [
-      { name: 'John Employee', email: 'employee@company.com', role: 'employee', password: 'password123' },
-      { name: 'Jane Engineer', email: 'engineer@company.com', role: 'engineer', password: 'password123' },
-      { name: 'Jane Manager', email: 'manager@company.com', role: 'manager', password: 'password123' },
-      { name: 'Bob Director', email: 'director@company.com', role: 'director', password: 'password123' },
-      { name: 'Alice VP', email: 'vp@company.com', role: 'vp', password: 'password123' },
-      { name: 'Charlie CFO', email: 'cfo@company.com', role: 'cfo', password: 'password123' },
-      { name: 'System Admin', email: 'admin@company.com', role: 'admin', password: 'admin123' }
+      { name: 'Alice Submitter', email: 'alice@company.com', role: 'submitter', password: 'password123' },
+      { name: 'Bob Submitter',   email: 'bob@company.com',   role: 'submitter', password: 'password123' },
+      { name: 'Carol Approver',  email: 'carol@company.com', role: 'approver',  password: 'password123' },
+      { name: 'David Approver',  email: 'david@company.com', role: 'approver',  password: 'password123' },
+      { name: 'System Admin',    email: 'admin@company.com', role: 'admin',     password: 'admin123'    },
     ];
-
-    const insertUser = db.prepare('INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)');
-    
-    for (const user of defaultUsers) {
-      const passwordHash = bcrypt.hashSync(user.password, 10);
-      try {
-        insertUser.run(user.name, user.email, user.role, passwordHash);
-        console.log(`Created user: ${user.name} (${user.email})`);
-      } catch (error) {
-        console.error(`Error creating user ${user.email}:`, error.message);
-      }
+    const ins = db.prepare('INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)');
+    for (const u of defaultUsers) {
+      try { ins.run(u.name, u.email, u.role, bcrypt.hashSync(u.password, 10)); } catch (_) {}
     }
+    console.log('Default users seeded.');
   }
 
-  // Always ensure admin user exists (in case it was deleted or database was modified)
-  const adminUser = db.prepare('SELECT * FROM users WHERE email = ?').get('admin@company.com');
-  if (!adminUser) {
-    console.log('Admin user not found, creating...');
-    const passwordHash = bcrypt.hashSync('admin123', 10);
-    const insertUser = db.prepare('INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)');
+  // Always ensure an admin account exists
+  const admin = db.prepare("SELECT id FROM users WHERE role = 'admin'").get();
+  if (!admin) {
     try {
-      insertUser.run('System Admin', 'admin@company.com', 'admin', passwordHash);
-      console.log('Admin user created successfully!');
-    } catch (error) {
-      console.error('Error creating admin user:', error.message);
-    }
-  } else {
-    console.log('Admin user already exists');
+      db.prepare('INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)').run(
+        'System Admin', 'admin@company.com', 'admin', bcrypt.hashSync('admin123', 10)
+      );
+    } catch (_) {}
   }
 
-  // Display all users for verification
-  const allUsers = db.prepare('SELECT id, name, email, role FROM users ORDER BY id').all();
-  console.log('Current users in database:');
-  console.table(allUsers);
+  // Fix D4: removed console.table dump of all users on every startup
+  console.log('Database initialized.');
 }
 
-// Authentication middleware
 function authenticateToken(req, res, next) {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
-
-  if (!token) {
-    return res.status(401).json({ error: 'Access token required' });
-  }
-
+  const token = (req.headers['authorization'] || '').split(' ')[1];
+  if (!token) return res.status(401).json({ error: 'Access token required' });
   jwt.verify(token, JWT_SECRET, (err, user) => {
-    if (err) {
-      return res.status(403).json({ error: 'Invalid token' });
-    }
+    if (err) return res.status(403).json({ error: 'Invalid token' });
     req.user = user;
     next();
   });
 }
 
-// Helper function to determine required approvers based on amount
-function getRequiredApprovers(amount) {
-  if (amount <= 1000) return 1;
-  if (amount <= 5000) return 2;
-  if (amount <= 10000) return 3;
-  if (amount <= 25000) return 4;
-  return 5;
+function requireAdmin(req, res, next) {
+  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin access required' });
+  next();
 }
 
-// Helper function to get approvers by role
-function getApproversByCount(count) {
-  const roles = ['manager', 'director', 'vp', 'cfo'];
-  const approvers = [];
-  
-  for (let i = 0; i < count && i < roles.length; i++) {
-    const users = db.prepare('SELECT id, name, role FROM users WHERE role = ?').all(roles[i]);
-    if (users.length > 0) {
-      approvers.push(users[0]);
-    }
-  }
-  
-  return approvers;
-}
+// ─── Auth ────────────────────────────────────────────────────────────────────
 
-// Routes
-
-// Login
-app.post('/api/auth/login', [
+// Fix S5: apply rate limiter to login
+app.post('/api/auth/login', loginLimiter, [
   body('email').isEmail().normalizeEmail(),
   body('password').isLength({ min: 1 })
 ], (req, res) => {
   const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return res.status(400).json({ errors: errors.array() });
-  }
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
   const { email, password } = req.body;
-  
   const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
-  
-  if (!user || !bcrypt.compareSync(password, user.password_hash)) {
+  if (!user || !bcrypt.compareSync(password, user.password_hash))
     return res.status(401).json({ error: 'Invalid credentials' });
-  }
 
   const token = jwt.sign(
     { id: user.id, email: user.email, role: user.role, name: user.name },
-    JWT_SECRET,
-    { expiresIn: '24h' }
+    JWT_SECRET, { expiresIn: '24h' }
   );
-
-  res.json({
-    token,
-    user: {
-      id: user.id,
-      name: user.name,
-      email: user.email,
-      role: user.role
-    }
-  });
+  res.json({ token, user: { id: user.id, name: user.name, email: user.email, role: user.role } });
 });
 
-// Get current user
 app.get('/api/auth/me', authenticateToken, (req, res) => {
   const user = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(req.user.id);
+  // Fix B4: guard against deleted users whose tokens are still valid
+  if (!user) return res.status(404).json({ error: 'User not found' });
   res.json(user);
 });
 
-// Create request (engineers only)
+// ─── Requests ────────────────────────────────────────────────────────────────
+
 app.post('/api/requests', authenticateToken, upload.single('attachment'), [
   body('title').isLength({ min: 1, max: 200 }),
   body('description').optional().isLength({ max: 1000 }),
   body('amount').isFloat({ min: 0.01 }),
-  body('category').isLength({ min: 1, max: 100 })
+  // Fix B6: validate category against the allowed list
+  body('category').isIn(CATEGORIES),
+  body('approverId').isInt({ min: 1 })
 ], (req, res) => {
   const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return res.status(400).json({ errors: errors.array() });
-  }
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
-  // Restrict request creation to engineers only
-  if (req.user.role !== 'engineer') {
-    return res.status(403).json({ error: 'Only engineers can create approval requests' });
-  }
+  if (req.user.role !== 'submitter')
+    return res.status(403).json({ error: 'Only submitters can create requests' });
 
-  const { title, description, amount, category } = req.body;
+  const { title, description, amount, category, approverId } = req.body;
+
+  const approver = db.prepare("SELECT id, name FROM users WHERE id = ? AND role = 'approver'").get(approverId);
+  if (!approver) return res.status(400).json({ error: 'Invalid approver selected' });
+
   const attachmentPath = req.file ? req.file.filename : null;
-  
-  // Insert request
-  const insertRequest = db.prepare('INSERT INTO requests (title, description, amount, category, attachment_path, user_id) VALUES (?, ?, ?, ?, ?, ?)');
-  const result = insertRequest.run(title, description, amount, category, attachmentPath, req.user.id);
-  
-  const requestId = result.lastInsertRowid;
-  
-  // Determine required approvers
-  const requiredApprovers = getRequiredApprovers(amount);
-  const approvers = getApproversByCount(requiredApprovers);
-  
-  // Create approval records
-  const insertApproval = db.prepare('INSERT INTO approvals (request_id, approver_id) VALUES (?, ?)');
-  for (const approver of approvers) {
-    insertApproval.run(requestId, approver.id);
-  }
-  
+  const result = db.prepare(
+    'INSERT INTO requests (title, description, amount, category, attachment_path, user_id) VALUES (?, ?, ?, ?, ?, ?)'
+  ).run(title, description || null, parseFloat(amount), category, attachmentPath, req.user.id);
+
+  db.prepare('INSERT INTO approvals (request_id, approver_id) VALUES (?, ?)').run(result.lastInsertRowid, approverId);
+
   res.status(201).json({
-    id: requestId,
-    title,
-    description,
-    amount,
-    category,
-    attachmentPath,
-    status: 'pending',
-    requiredApprovers: approvers.length
+    id: result.lastInsertRowid, title, amount, category, status: 'pending', approver: approver.name
   });
 });
 
-// Get user's requests
 app.get('/api/requests/my', authenticateToken, (req, res) => {
   const requests = db.prepare(`
-    SELECT r.*, 
-           COUNT(a.id) as total_approvals,
-           COUNT(CASE WHEN a.status = 'approved' THEN 1 END) as approved_count,
-           COUNT(CASE WHEN a.status = 'rejected' THEN 1 END) as rejected_count
+    SELECT r.*,
+           u.name as approver_name,
+           a.status as approval_status
     FROM requests r
     LEFT JOIN approvals a ON r.id = a.request_id
+    LEFT JOIN users u ON a.approver_id = u.id
     WHERE r.user_id = ?
-    GROUP BY r.id
     ORDER BY r.created_at DESC
   `).all(req.user.id);
-  
   res.json(requests);
 });
 
-// Get pending approvals for user
+app.get('/api/requests/:id', authenticateToken, (req, res) => {
+  const { id } = req.params;
+  const request = db.prepare(`
+    SELECT r.*, u.name as requester_name
+    FROM requests r JOIN users u ON r.user_id = u.id
+    WHERE r.id = ?
+  `).get(id);
+
+  if (!request) return res.status(404).json({ error: 'Request not found' });
+
+  const isOwner = req.user.id === request.user_id;
+  const isAdmin = req.user.role === 'admin';
+  const isApprover = !!db.prepare(
+    'SELECT id FROM approvals WHERE request_id = ? AND approver_id = ?'
+  ).get(id, req.user.id);
+
+  if (!isOwner && !isAdmin && !isApprover)
+    return res.status(403).json({ error: 'Forbidden' });
+
+  const approvals = db.prepare(`
+    SELECT a.id, a.status, a.comments, a.created_at, a.updated_at, u.name as approver_name
+    FROM approvals a JOIN users u ON a.approver_id = u.id
+    WHERE a.request_id = ?
+    ORDER BY a.created_at ASC
+  `).all(id);
+
+  const timeline = [
+    { action: 'submitted', user_name: request.requester_name, time: request.created_at, comments: null }
+  ];
+
+  for (const a of approvals) {
+    if (a.status === 'pending') {
+      timeline.push({ action: 'pending', user_name: a.approver_name, time: a.created_at, comments: null });
+    } else {
+      timeline.push({ action: a.status, user_name: a.approver_name, time: a.updated_at, comments: a.comments });
+    }
+  }
+
+  res.json({ ...request, approvals, timeline });
+});
+
+// ─── Approvals ───────────────────────────────────────────────────────────────
+
 app.get('/api/approvals/pending', authenticateToken, (req, res) => {
   const approvals = db.prepare(`
-    SELECT a.*, r.title, r.description, r.amount, r.category, r.attachment_path, u.name as requester_name
+    SELECT a.*, r.title, r.description, r.amount, r.category, r.attachment_path, r.created_at,
+           u.name as requester_name
     FROM approvals a
     JOIN requests r ON a.request_id = r.id
     JOIN users u ON r.user_id = u.id
     WHERE a.approver_id = ? AND a.status = 'pending'
     ORDER BY r.created_at ASC
   `).all(req.user.id);
-  
   res.json(approvals);
 });
 
-// Get completed approvals for user (approved/rejected by this user)
 app.get('/api/approvals/completed', authenticateToken, (req, res) => {
   const approvals = db.prepare(`
-    SELECT a.*, r.title, r.description, r.amount, r.category, r.attachment_path, r.status as request_status,
-           u.name as requester_name, a.updated_at as approval_date
+    SELECT a.*, r.title, r.description, r.amount, r.category, r.attachment_path,
+           r.status as request_status, u.name as requester_name,
+           a.updated_at as approval_date
     FROM approvals a
     JOIN requests r ON a.request_id = r.id
     JOIN users u ON r.user_id = u.id
     WHERE a.approver_id = ? AND a.status IN ('approved', 'rejected')
     ORDER BY a.updated_at DESC
   `).all(req.user.id);
-  
   res.json(approvals);
 });
 
-// Approve/reject request
-app.put('/api/approvals/:id', authenticateToken, (req, res) => {
-  // Handle file upload with custom error handling
-  upload.single('editedPdf')(req, res, (err) => {
-    if (err) {
-      console.error('Multer error:', err);
-      return res.status(400).json({ error: 'File upload error: ' + err.message });
-    }
-    
-    // Validate request body AFTER multer has processed it
-    const { status, comments, nextApproverId } = req.body;
-    
-    // Manual validation since express-validator doesn't work well with multipart/form-data
-    if (!status || !['approved', 'rejected'].includes(status)) {
-      console.error('Invalid status:', status);
-      return res.status(400).json({ error: 'Status must be either "approved" or "rejected"' });
-    }
-    
-    if (comments && comments.length > 500) {
-      console.error('Comments too long:', comments.length);
-      return res.status(400).json({ error: 'Comments must be 500 characters or less' });
-    }
-    
-    if (nextApproverId && (isNaN(parseInt(nextApproverId)) || parseInt(nextApproverId) <= 0)) {
-      console.error('Invalid nextApproverId:', nextApproverId);
-      return res.status(400).json({ error: 'Next approver ID must be a valid positive integer' });
-    }
-    
-    handleApprovalUpdate(req, res);
-  });
+app.put('/api/approvals/:id', authenticateToken, [
+  body('status').isIn(['approved', 'rejected']),
+  body('comments').optional().isLength({ max: 500 })
+], (req, res) => {
+  const errors = validationResult(req);
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+
+  const { id } = req.params;
+  const { status, comments } = req.body;
+
+  const approval = db.prepare('SELECT * FROM approvals WHERE id = ? AND approver_id = ?').get(id, req.user.id);
+  if (!approval) return res.status(404).json({ error: 'Approval not found' });
+  if (approval.status !== 'pending') return res.status(400).json({ error: 'Already decided' });
+
+  db.prepare('UPDATE approvals SET status = ?, comments = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?')
+    .run(status, comments || null, id);
+
+  db.prepare('UPDATE requests SET status = ? WHERE id = ?').run(status, approval.request_id);
+
+  const request = db.prepare('SELECT * FROM requests WHERE id = ?').get(approval.request_id);
+
+  const notifTitle = status === 'approved'
+    ? `"${request.title}" Approved`
+    : `"${request.title}" Rejected`;
+  const notifMessage = status === 'approved'
+    ? `Your request has been approved by ${req.user.name}.`
+    : `Your request was rejected by ${req.user.name}. Reason: ${comments || 'No reason provided.'}`;
+
+  db.prepare('INSERT INTO notifications (user_id, request_id, title, message, type) VALUES (?, ?, ?, ?, ?)')
+    .run(request.user_id, request.id, notifTitle, notifMessage, status === 'approved' ? 'approval' : 'rejection');
+
+  res.json({ success: true, requestStatus: status });
 });
 
-function handleApprovalUpdate(req, res) {
-  try {
-    const { id } = req.params;
-    const { status, comments, nextApproverId } = req.body;
-    const editedPdfPath = req.file ? req.file.filename : null;
-    
-    console.log('Approval update - ID:', id);
-    console.log('Status:', status);
-    console.log('File received:', !!req.file);
-    console.log('Edited PDF path:', editedPdfPath);
-    if (req.file) {
-      console.log('File details:', {
-        originalname: req.file.originalname,
-        filename: req.file.filename,
-        size: req.file.size,
-        mimetype: req.file.mimetype
-      });
-    }
-  
-    // Check if user is the approver
-    const approval = db.prepare('SELECT * FROM approvals WHERE id = ? AND approver_id = ?').get(id, req.user.id);
-    if (!approval) {
-      return res.status(404).json({ error: 'Approval not found' });
-    }
-    
-    console.log('Approval found for request ID:', approval.request_id);
-  
-    // If there's an edited PDF, update the request with the new attachment
-    // This ensures the next approver sees the edited version
-    if (editedPdfPath) {
-      const filePath = path.join(uploadsDir, editedPdfPath);
-      const fileExists = fs.existsSync(filePath);
-      console.log('Editing PDF file exists:', fileExists, 'at path:', filePath);
-      
-      if (fileExists) {
-        console.log('Updating request attachment_path from', approval.request_id, 'to', editedPdfPath);
-        const updateResult = db.prepare('UPDATE requests SET attachment_path = ? WHERE id = ?').run(editedPdfPath, approval.request_id);
-        console.log('Update result:', updateResult);
-      } else {
-        console.error('ERROR: Edited PDF file does not exist on disk:', filePath);
-      }
-    } else {
-      console.log('No edited PDF received, keeping original attachment');
-    }
-  
-    // Update approval
-    db.prepare('UPDATE approvals SET status = ?, comments = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(status, comments, id);
-    
-    // Handle rejection - notify original submitter
-    if (status === 'rejected') {
-      // Get request details and original submitter
-      const request = db.prepare(`
-        SELECT r.*, u.name as submitter_name, u.email as submitter_email 
-        FROM requests r 
-        JOIN users u ON r.user_id = u.id 
-        WHERE r.id = ?
-      `).get(approval.request_id);
-      
-      // Update request status to rejected immediately
-      db.prepare('UPDATE requests SET status = ? WHERE id = ?').run('rejected', approval.request_id);
-      
-      // Create notification for the original submitter
-      const notificationTitle = `Request "${request.title}" Rejected`;
-      const notificationMessage = `Your request has been rejected by ${req.user.name}. Reason: ${comments || 'No specific reason provided.'}`;
-      
-      db.prepare(`
-        INSERT INTO notifications (user_id, request_id, title, message, type) 
-        VALUES (?, ?, ?, ?, ?)
-      `).run(request.user_id, request.id, notificationTitle, notificationMessage, 'rejection');
-      
-      console.log(`Request ${request.title} rejected by ${req.user.name}. Notification sent to ${request.submitter_name}`);
-    }
-    
-    // If approved and nextApproverId is provided, create new approval for next approver
-    if (status === 'approved' && nextApproverId) {
-      // Verify the next approver exists and has a higher role
-      const nextApprover = db.prepare('SELECT id, name, role FROM users WHERE id = ?').get(nextApproverId);
-      if (nextApprover) {
-        const roleHierarchy = ROLE_HIERARCHY;
-        const currentRoleIndex = roleHierarchy.indexOf(req.user.role);
-        const nextApproverRoleIndex = roleHierarchy.indexOf(nextApprover.role);
-        
-        if (nextApproverRoleIndex > currentRoleIndex) {
-          // Check if an approval for this approver already exists
-          const existingApproval = db.prepare('SELECT id FROM approvals WHERE request_id = ? AND approver_id = ?').get(approval.request_id, nextApproverId);
-          
-          if (!existingApproval) {
-            // Create new approval record
-            db.prepare('INSERT INTO approvals (request_id, approver_id, status) VALUES (?, ?, ?)').run(approval.request_id, nextApproverId, 'pending');
-          }
-        }
-      }
-    }
-    
-    // Check if all approvals are complete (only count non-pending approvals)
-    const requestApprovals = db.prepare('SELECT status FROM approvals WHERE request_id = ?').all(approval.request_id);
-    const pendingApprovals = requestApprovals.filter(a => a.status === 'pending');
-    const anyRejected = requestApprovals.some(a => a.status === 'rejected');
-    
-    let requestStatus = 'pending';
-    if (anyRejected) {
-      requestStatus = 'rejected';
-    } else if (pendingApprovals.length === 0) {
-      // All approvals are either approved or rejected, and we know none are rejected from above
-      requestStatus = 'approved';
-    }
-    
-    // Update request status if needed
-    if (requestStatus !== 'pending') {
-      db.prepare('UPDATE requests SET status = ? WHERE id = ?').run(requestStatus, approval.request_id);
-    }
-    
-    console.log('Approval processed successfully');
-    console.log('Final request status:', requestStatus);
-    console.log('Edited PDF saved as:', editedPdfPath || 'none');
-    
-    res.json({ 
-      success: true, 
-      requestStatus,
-      editedPdfPath: editedPdfPath || null,
-      nextApproverAdded: status === 'approved' && nextApproverId ? true : false,
-      message: editedPdfPath ? 'Approval processed with edited PDF saved' : 'Approval processed'
-    });
-  } catch (error) {
-    console.error('Error in handleApprovalUpdate:', error);
-    res.status(500).json({ error: 'Failed to update approval: ' + error.message });
-  }
-}
+// ─── Users ───────────────────────────────────────────────────────────────────
 
-// Admin middleware - restrict to admin users (allow CFO as backup)
-function requireAdmin(req, res, next) {
-  if (req.user.role !== 'admin' && req.user.role !== 'cfo') {
-    return res.status(403).json({ error: 'Admin access required' });
-  }
-  next();
-}
+app.get('/api/users/approvers', authenticateToken, (req, res) => {
+  const approvers = db.prepare("SELECT id, name, email FROM users WHERE role = 'approver' ORDER BY name").all();
+  res.json(approvers);
+});
 
-// Get all users (for admin)
 app.get('/api/users', authenticateToken, requireAdmin, (req, res) => {
   const users = db.prepare('SELECT id, name, email, role, created_at FROM users ORDER BY created_at DESC').all();
   res.json(users);
 });
 
-// Get available higher-up approvers for next approval
-app.get('/api/users/approvers', authenticateToken, (req, res) => {
-  const currentUser = req.user;
-  const roleHierarchy = ROLE_HIERARCHY;
-  const currentRoleIndex = roleHierarchy.indexOf(currentUser.role);
-  
-  // Get users with higher roles than current user
-  const higherRoles = roleHierarchy.slice(currentRoleIndex + 1);
-  const approvers = [];
-  
-  for (const role of higherRoles) {
-    const users = db.prepare('SELECT id, name, email, role FROM users WHERE role = ? ORDER BY name').all(role);
-    approvers.push(...users);
-  }
-  
-  res.json(approvers);
-});
+// ─── Notifications ───────────────────────────────────────────────────────────
 
-// Get notifications for current user
 app.get('/api/notifications', authenticateToken, (req, res) => {
-  const notifications = db.prepare(`
-    SELECT n.*, r.title as request_title 
-    FROM notifications n 
-    JOIN requests r ON n.request_id = r.id 
-    WHERE n.user_id = ? 
-    ORDER BY n.created_at DESC 
+  const notifs = db.prepare(`
+    SELECT n.*, r.title as request_title
+    FROM notifications n JOIN requests r ON n.request_id = r.id
+    WHERE n.user_id = ?
+    ORDER BY n.created_at DESC
     LIMIT 50
   `).all(req.user.id);
-  
-  res.json(notifications);
+  res.json(notifs);
 });
 
-// Mark notification as read
 app.put('/api/notifications/:id/read', authenticateToken, (req, res) => {
-  const { id } = req.params;
-  
-  // Verify notification belongs to current user
-  const notification = db.prepare('SELECT * FROM notifications WHERE id = ? AND user_id = ?').get(id, req.user.id);
-  if (!notification) {
-    return res.status(404).json({ error: 'Notification not found' });
-  }
-  
-  db.prepare('UPDATE notifications SET read_status = 1 WHERE id = ?').run(id);
+  const notif = db.prepare('SELECT * FROM notifications WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (!notif) return res.status(404).json({ error: 'Not found' });
+  db.prepare('UPDATE notifications SET read_status = 1 WHERE id = ?').run(req.params.id);
   res.json({ success: true });
 });
 
-// Create new user (admin only)
+app.post('/api/notifications/read-all', authenticateToken, (req, res) => {
+  db.prepare('UPDATE notifications SET read_status = 1 WHERE user_id = ?').run(req.user.id);
+  res.json({ success: true });
+});
+
+// ─── Admin ───────────────────────────────────────────────────────────────────
+
+app.get('/api/admin/stats', authenticateToken, requireAdmin, (req, res) => {
+  const stats = {
+    totalUsers:       db.prepare('SELECT COUNT(*) as c FROM users').get().c,
+    totalRequests:    db.prepare('SELECT COUNT(*) as c FROM requests').get().c,
+    pendingRequests:  db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='pending'").get().c,
+    approvedRequests: db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='approved'").get().c,
+    rejectedRequests: db.prepare("SELECT COUNT(*) as c FROM requests WHERE status='rejected'").get().c,
+    usersByRole: db.prepare('SELECT role, COUNT(*) as count FROM users GROUP BY role ORDER BY role').all()
+  };
+  res.json(stats);
+});
+
 app.post('/api/admin/users', authenticateToken, requireAdmin, [
   body('name').isLength({ min: 1, max: 100 }),
   body('email').isEmail().normalizeEmail(),
-  body('role').isIn(ALL_ROLES),
+  body('role').isIn(ROLES),
   body('password').isLength({ min: 6 })
 ], (req, res) => {
   const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return res.status(400).json({ errors: errors.array() });
-  }
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
   const { name, email, role, password } = req.body;
-  
-  try {
-    // Check if email already exists
-    const existingUser = db.prepare('SELECT id FROM users WHERE email = ?').get(email);
-    if (existingUser) {
-      return res.status(400).json({ error: 'Email already exists' });
-    }
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(email))
+    return res.status(400).json({ error: 'Email already exists' });
 
-    const passwordHash = bcrypt.hashSync(password, 10);
-    const insertUser = db.prepare('INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)');
-    const result = insertUser.run(name, email, role, passwordHash);
-    
-    res.status(201).json({
-      id: result.lastInsertRowid,
-      name,
-      email,
-      role,
-      created_at: new Date().toISOString()
-    });
-  } catch (error) {
-    console.error('Error creating user:', error);
-    res.status(500).json({ error: 'Failed to create user' });
-  }
+  const result = db.prepare('INSERT INTO users (name, email, role, password_hash) VALUES (?, ?, ?, ?)')
+    .run(name, email, role, bcrypt.hashSync(password, 10));
+
+  res.status(201).json({ id: result.lastInsertRowid, name, email, role, created_at: new Date().toISOString() });
 });
 
-// Update user role/details (admin only)
 app.put('/api/admin/users/:id', authenticateToken, requireAdmin, [
   body('name').optional().isLength({ min: 1, max: 100 }),
   body('email').optional().isEmail().normalizeEmail(),
-  body('role').optional().isIn(ALL_ROLES),
-  body('status').optional().isIn(['active', 'inactive'])
+  body('role').optional().isIn(ROLES)
 ], (req, res) => {
   const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return res.status(400).json({ errors: errors.array() });
-  }
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
 
   const { id } = req.params;
-  const updates = req.body;
-  
-  try {
-    // Get current user
-    const currentUser = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
-    if (!currentUser) {
-      return res.status(404).json({ error: 'User not found' });
-    }
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  if (!user) return res.status(404).json({ error: 'User not found' });
 
-    // Prevent admin from downgrading themselves
-    if (parseInt(id) === req.user.id && updates.role && updates.role !== 'admin') {
-      return res.status(400).json({ error: 'Cannot change your own admin role' });
-    }
+  if (parseInt(id) === req.user.id && req.body.role && req.body.role !== 'admin')
+    return res.status(400).json({ error: 'Cannot change your own admin role' });
 
-    // Build update query dynamically
-    const updateFields = [];
-    const updateValues = [];
-    
-    if (updates.name) {
-      updateFields.push('name = ?');
-      updateValues.push(updates.name);
-    }
-    if (updates.email) {
-      // Check email uniqueness
-      const emailExists = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(updates.email, id);
-      if (emailExists) {
-        return res.status(400).json({ error: 'Email already exists' });
-      }
-      updateFields.push('email = ?');
-      updateValues.push(updates.email);
-    }
-    if (updates.role) {
-      updateFields.push('role = ?');
-      updateValues.push(updates.role);
-    }
-
-    if (updateFields.length === 0) {
-      return res.status(400).json({ error: 'No valid fields to update' });
-    }
-
-    updateValues.push(id);
-    const updateQuery = `UPDATE users SET ${updateFields.join(', ')} WHERE id = ?`;
-    db.prepare(updateQuery).run(...updateValues);
-
-    // Return updated user
-    const updatedUser = db.prepare('SELECT id, name, email, role, created_at FROM users WHERE id = ?').get(id);
-    res.json(updatedUser);
-  } catch (error) {
-    console.error('Error updating user:', error);
-    res.status(500).json({ error: 'Failed to update user' });
+  const fields = [], vals = [];
+  if (req.body.name)  { fields.push('name = ?');  vals.push(req.body.name); }
+  if (req.body.email) {
+    if (db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(req.body.email, id))
+      return res.status(400).json({ error: 'Email already exists' });
+    fields.push('email = ?'); vals.push(req.body.email);
   }
+  if (req.body.role)  { fields.push('role = ?');  vals.push(req.body.role); }
+  if (!fields.length) return res.status(400).json({ error: 'Nothing to update' });
+
+  vals.push(id);
+  db.prepare(`UPDATE users SET ${fields.join(', ')} WHERE id = ?`).run(...vals);
+  res.json(db.prepare('SELECT id, name, email, role, created_at FROM users WHERE id = ?').get(id));
 });
 
-// Deactivate/delete user (admin only)
 app.delete('/api/admin/users/:id', authenticateToken, requireAdmin, (req, res) => {
   const { id } = req.params;
-  
-  try {
-    // Prevent admin from deleting themselves
-    if (parseInt(id) === req.user.id) {
-      return res.status(400).json({ error: 'Cannot delete your own account' });
-    }
-
-    // Check if user exists
-    const user = db.prepare('SELECT id FROM users WHERE id = ?').get(id);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    // Delete user (this will also cascade to their requests and approvals)
-    db.prepare('DELETE FROM users WHERE id = ?').run(id);
-    
-    res.json({ success: true, message: 'User deleted successfully' });
-  } catch (error) {
-    console.error('Error deleting user:', error);
-    res.status(500).json({ error: 'Failed to delete user' });
-  }
+  if (parseInt(id) === req.user.id) return res.status(400).json({ error: 'Cannot delete your own account' });
+  if (!db.prepare('SELECT id FROM users WHERE id = ?').get(id))
+    return res.status(404).json({ error: 'User not found' });
+  db.prepare('DELETE FROM users WHERE id = ?').run(id);
+  res.json({ success: true });
 });
 
-// Reset user password (admin only)
 app.post('/api/admin/users/:id/reset-password', authenticateToken, requireAdmin, [
   body('password').isLength({ min: 6 })
 ], (req, res) => {
   const errors = validationResult(req);
-  if (!errors.isEmpty()) {
-    return res.status(400).json({ errors: errors.array() });
-  }
-
-  const { id } = req.params;
-  const { password } = req.body;
-  
-  try {
-    // Check if user exists
-    const user = db.prepare('SELECT id FROM users WHERE id = ?').get(id);
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-
-    const passwordHash = bcrypt.hashSync(password, 10);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(passwordHash, id);
-    
-    res.json({ success: true, message: 'Password reset successfully' });
-  } catch (error) {
-    console.error('Error resetting password:', error);
-    res.status(500).json({ error: 'Failed to reset password' });
-  }
+  if (!errors.isEmpty()) return res.status(400).json({ errors: errors.array() });
+  if (!db.prepare('SELECT id FROM users WHERE id = ?').get(req.params.id))
+    return res.status(404).json({ error: 'User not found' });
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+    .run(bcrypt.hashSync(req.body.password, 10), req.params.id);
+  res.json({ success: true });
 });
 
-// Get admin statistics
-app.get('/api/admin/stats', authenticateToken, requireAdmin, (req, res) => {
-  try {
-    console.log('Fetching admin statistics...');
-    
-    // Check if requests table exists
-    const tablesQuery = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all();
-    console.log('Available tables:', tablesQuery.map(t => t.name));
-    
-    const stats = {
-      totalUsers: db.prepare('SELECT COUNT(*) as count FROM users').get().count,
-      totalRequests: 0,
-      pendingRequests: 0,
-      approvedRequests: 0,
-      rejectedRequests: 0,
-      usersByRole: (() => {
-        // Create dynamic ORDER BY clause based on role hierarchy
-        const orderClauses = [...ROLE_HIERARCHY].reverse().map((role, index) => 
-          `WHEN '${role}' THEN ${index + 2}`
-        ).join(' ');
-        
-        return db.prepare(`
-          SELECT role, COUNT(*) as count 
-          FROM users 
-          GROUP BY role 
-          ORDER BY CASE role 
-            WHEN 'admin' THEN 1 
-            ${orderClauses}
-          END
-        `).all();
-      })()
-    };
-    
-    // Only query requests table if it exists
-    try {
-      const requestsExist = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='requests'").get();
-      if (requestsExist) {
-        console.log('Requests table exists, querying...');
-        stats.totalRequests = db.prepare('SELECT COUNT(*) as count FROM requests').get().count;
-        stats.pendingRequests = db.prepare('SELECT COUNT(*) as count FROM requests WHERE status = "pending"').get().count;
-        stats.approvedRequests = db.prepare('SELECT COUNT(*) as count FROM requests WHERE status = "approved"').get().count;
-        stats.rejectedRequests = db.prepare('SELECT COUNT(*) as count FROM requests WHERE status = "rejected"').get().count;
-      } else {
-        console.log('Requests table does not exist');
-      }
-    } catch (requestError) {
-      console.log('Error querying requests table:', requestError.message);
-    }
-    
-    console.log('Stats prepared:', stats);
-    res.json(stats);
-  } catch (error) {
-    console.error('Error fetching admin stats:', error);
-    res.status(500).json({ error: 'Failed to fetch statistics' });
-  }
-});
+// ─── Boot ─────────────────────────────────────────────────────────────────────
 
-// Get all requests (admin view)
-app.get('/api/admin/requests', authenticateToken, requireAdmin, (req, res) => {
-  try {
-    console.log('Fetching admin requests...');
-    
-    // Check if requests and approvals tables exist
-    const requestsExist = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='requests'").get();
-    const approvalsExist = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='approvals'").get();
-    
-    if (!requestsExist) {
-      console.log('Requests table does not exist, returning empty array');
-      return res.json([]);
-    }
-    
-    if (!approvalsExist) {
-      console.log('Approvals table does not exist, querying requests only');
-      const requests = db.prepare(`
-        SELECT r.*, u.name as requester_name, u.email as requester_email
-        FROM requests r
-        JOIN users u ON r.user_id = u.id
-        ORDER BY r.created_at DESC
-      `).all();
-      return res.json(requests);
-    }
-    
-    const requests = db.prepare(`
-      SELECT r.*, u.name as requester_name, u.email as requester_email,
-             COUNT(a.id) as total_approvals,
-             COUNT(CASE WHEN a.status = 'approved' THEN 1 END) as approved_count,
-             COUNT(CASE WHEN a.status = 'rejected' THEN 1 END) as rejected_count
-      FROM requests r
-      JOIN users u ON r.user_id = u.id
-      LEFT JOIN approvals a ON r.id = a.request_id
-      GROUP BY r.id
-      ORDER BY r.created_at DESC
-    `).all();
-    
-    console.log('Found', requests.length, 'requests');
-    res.json(requests);
-  } catch (error) {
-    console.error('Error fetching requests:', error);
-    res.status(500).json({ error: 'Failed to fetch requests' });
-  }
-});
-
-// Add endpoint to serve uploaded files
-app.get('/api/files/:filename', (req, res) => {
-  const filename = req.params.filename;
-  const filePath = path.join(uploadsDir, filename);
-  
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: 'File not found' });
-  }
-});
-
-// Initialize database and start server
 initializeDatabase();
-
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-}); 
+app.listen(PORT, () => console.log(`Server running on port ${PORT}`));

@@ -1,13 +1,8 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import axios from 'axios';
+import StatusBadge from './StatusBadge';
 
-const ROLES = ['employee', 'engineer', 'manager', 'director', 'vp', 'cfo', 'admin'];
-
-function statusBadge(status) {
-  if (status === 'approved') return <span className="badge badge-success">Approved</span>;
-  if (status === 'rejected') return <span className="badge badge-danger">Rejected</span>;
-  return <span className="badge badge-warning">Pending</span>;
-}
+const ROLES = ['submitter', 'approver', 'admin'];
 
 const AdminPanel = ({ user }) => {
   const [tab, setTab] = useState('overview');
@@ -21,13 +16,11 @@ const AdminPanel = ({ user }) => {
   const [showResetPw, setShowResetPw] = useState(false);
   const [selectedUser, setSelectedUser] = useState(null);
 
-  const [createForm, setCreateForm] = useState({ name: '', email: '', role: 'employee', password: '' });
+  const [createForm, setCreateForm] = useState({ name: '', email: '', role: 'submitter', password: '' });
   const [editForm, setEditForm] = useState({ name: '', email: '', role: '' });
   const [pwForm, setPwForm] = useState({ password: '', confirm: '' });
 
-  useEffect(() => { fetchData(); }, []);
-
-  const fetchData = async () => {
+  const fetchData = useCallback(async () => {
     try {
       const [statsRes, usersRes] = await Promise.all([
         axios.get('/api/admin/stats'),
@@ -41,7 +34,9 @@ const AdminPanel = ({ user }) => {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => { fetchData(); }, [fetchData]);
 
   const handleCreate = async e => {
     e.preventDefault();
@@ -50,7 +45,7 @@ const AdminPanel = ({ user }) => {
     try {
       await axios.post('/api/admin/users', createForm);
       setShowCreate(false);
-      setCreateForm({ name: '', email: '', role: 'employee', password: '' });
+      setCreateForm({ name: '', email: '', role: 'submitter', password: '' });
       fetchData();
     } catch (err) { alert(err.response?.data?.error || 'Failed to create user.'); }
     finally { setActionLoading(false); }

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 
@@ -7,33 +7,29 @@ const CATEGORIES = [
   'Expense Report', 'Commercial Proposal', 'Maintenance Procedure', 'Payment',
 ];
 
-function approverCount(amount) {
-  if (amount <= 1000)  return 1;
-  if (amount <= 5000)  return 2;
-  if (amount <= 10000) return 3;
-  if (amount <= 25000) return 4;
-  return 5;
-}
-
 const CreateRequest = ({ user }) => {
   const navigate = useNavigate();
-  const [form, setForm] = useState({ title: '', description: '', amount: '', category: '' });
+  const [form, setForm] = useState({ title: '', description: '', amount: '', category: '', approverId: '' });
+  const [approvers, setApprovers] = useState([]);
   const [file, setFile] = useState(null);
   const [fileError, setFileError] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
 
-  if (user.role !== 'engineer') {
+  useEffect(() => {
+    axios.get('/api/users/approvers')
+      .then(r => setApprovers(r.data))
+      .catch(() => setError('Could not load approvers. Please try again.'));
+  }, []);
+
+  if (user.role !== 'submitter') {
     return (
       <div className="page-enter">
         <div className="page-header">
           <h1 className="page-title">Access Denied</h1>
-          <p className="page-subtitle">Only engineers can create approval requests.</p>
+          <p className="page-subtitle">Only submitters can create approval requests.</p>
         </div>
         <div className="card" style={{ textAlign: 'center', padding: '48px 24px' }}>
-          <p style={{ fontSize: 13, color: 'var(--text-secondary)', marginBottom: 16 }}>
-            Contact an administrator if you believe this is an error.
-          </p>
           <button className="btn btn-secondary" onClick={() => navigate('/')}>
             Back to Dashboard
           </button>
@@ -49,12 +45,13 @@ const CreateRequest = ({ user }) => {
     setFileError('');
     if (!f) return;
     if (f.type !== 'application/pdf') { setFileError('Only PDF files are allowed.'); return; }
-    if (f.size > 5 * 1024 * 1024)    { setFileError('File must be under 5 MB.'); return; }
+    if (f.size > 5 * 1024 * 1024) { setFileError('File must be under 5 MB.'); return; }
     setFile(f);
   };
 
   const handleSubmit = async e => {
     e.preventDefault();
+    if (!form.approverId) { setError('Please select an approver.'); return; }
     setLoading(true);
     setError('');
     try {
@@ -63,6 +60,7 @@ const CreateRequest = ({ user }) => {
       fd.append('description', form.description);
       fd.append('amount', parseFloat(form.amount));
       fd.append('category', form.category);
+      fd.append('approverId', form.approverId);
       if (file) fd.append('attachment', file);
       await axios.post('/api/requests', fd, { headers: { 'Content-Type': 'multipart/form-data' } });
       navigate('/requests');
@@ -73,13 +71,11 @@ const CreateRequest = ({ user }) => {
     }
   };
 
-  const parsedAmount = parseFloat(form.amount) || 0;
-
   return (
     <div className="page-enter">
       <div className="page-header">
-        <h1 className="page-title">Create Request</h1>
-        <p className="page-subtitle">Submit a new document for approval</p>
+        <h1 className="page-title">New Request</h1>
+        <p className="page-subtitle">Submit a document for approval</p>
       </div>
 
       <div className="card" style={{ maxWidth: 600 }}>
@@ -97,7 +93,7 @@ const CreateRequest = ({ user }) => {
             <label className="form-label" htmlFor="description">Description</label>
             <textarea
               id="description" name="description"
-              className="form-textarea" placeholder="Describe the purpose and context of this request…"
+              className="form-textarea" placeholder="Describe the purpose of this request…"
               value={form.description} onChange={handleChange}
             />
           </div>
@@ -110,11 +106,6 @@ const CreateRequest = ({ user }) => {
               className="form-input" placeholder="0.00"
               value={form.amount} onChange={handleChange}
             />
-            {parsedAmount > 0 && (
-              <div className="form-hint">
-                Requires {approverCount(parsedAmount)} approver{approverCount(parsedAmount) > 1 ? 's' : ''}
-              </div>
-            )}
           </div>
 
           <div className="form-group">
@@ -130,6 +121,23 @@ const CreateRequest = ({ user }) => {
           </div>
 
           <div className="form-group">
+            <label className="form-label" htmlFor="approverId">Approver *</label>
+            <select
+              id="approverId" name="approverId" required
+              className="form-select"
+              value={form.approverId} onChange={handleChange}
+            >
+              <option value="">Select an approver</option>
+              {approvers.map(a => (
+                <option key={a.id} value={a.id}>{a.name}</option>
+              ))}
+            </select>
+            {approvers.length === 0 && (
+              <div className="form-hint">No approvers available — contact your admin.</div>
+            )}
+          </div>
+
+          <div className="form-group">
             <label className="form-label" htmlFor="attachment">Attachment (PDF)</label>
             <input
               id="attachment" type="file" accept=".pdf"
@@ -142,9 +150,7 @@ const CreateRequest = ({ user }) => {
               </div>
             )}
             {fileError && <div className="form-error">{fileError}</div>}
-            {!fileError && !file && (
-              <div className="form-hint">PDF only, max 5 MB</div>
-            )}
+            {!fileError && !file && <div className="form-hint">PDF only, max 5 MB</div>}
           </div>
 
           {error && <div className="form-error" style={{ marginBottom: 14 }}>{error}</div>}
@@ -158,17 +164,6 @@ const CreateRequest = ({ user }) => {
             </button>
           </div>
         </form>
-      </div>
-
-      <div className="approval-info" style={{ maxWidth: 600, marginTop: 16 }}>
-        <div className="approval-info-title">Approval thresholds</div>
-        <div className="approval-info-grid">
-          <div className="approval-info-row"><strong>≤ $1,000</strong> — 1 approver</div>
-          <div className="approval-info-row"><strong>$1,001 – $5,000</strong> — 2 approvers</div>
-          <div className="approval-info-row"><strong>$5,001 – $10,000</strong> — 3 approvers</div>
-          <div className="approval-info-row"><strong>$10,001 – $25,000</strong> — 4 approvers</div>
-          <div className="approval-info-row"><strong>&gt; $25,000</strong> — 5 approvers</div>
-        </div>
       </div>
     </div>
   );
